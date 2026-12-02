@@ -28,10 +28,23 @@ Usage:
 """
 import argparse
 import asyncio
+import gc
 import logging
 import math
+import os
+import sys
 import threading
 import uuid
+
+# When frozen (PyInstaller bridge.exe), the libiio DLLs are bundled next to
+# the exe, but pylibiio locates them with ctypes.util.find_library(), which
+# only searches PATH -- not the exe's directory. Without this, bridge.exe
+# fails to import iio on any machine without libiio in System32. Must run
+# before anything imports adi/iio.
+if getattr(sys, "frozen", False):
+    os.environ["PATH"] = (
+        os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", "")
+    )
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
@@ -45,7 +58,8 @@ from admt4000_app import (
     run_tmc5240_basic,
 )
 from adi.admt4000 import admt4000
-from adi.admt4000ard1z import admt4000ard1z
+from adi.admt4000ard1z import admt4000ard1z, admt4000ard2z
+from adi.tmc5240 import tmc5240
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("admt4000_bridge")
@@ -104,6 +118,28 @@ class PowerdownRequest(BaseModel):
     cw_steps: bool = False
 
 
+class _admt4000_kit(admt4000ard1z):
+    """admt4000ard1z whose TMC5240 motor is optional.
+
+    Some no-OS firmwares (e.g. adin1110_admt4000 over Ethernet) expose
+    admt_evb + a buffer-capable admt4000 but no tmc5240 device, which makes
+    plain admt4000ard1z fail with "No device found with name tmc5240".
+    Probing first and falling back to admt4000ard2z would need a second
+    connection (unreliable on this hardware, see DeviceState), so instead
+    connect once without the motor and attach it from the same IIO context
+    only if it's present. motor is None when the board has no TMC5240.
+    """
+
+    def __init__(self, uri, motor_direction=-1):
+        admt4000ard2z.__init__(self, uri)
+        names = [d.name for d in self._ctx.devices]
+        self.motor = (
+            tmc5240(self._ctx, direction=motor_direction)
+            if "tmc5240" in names
+            else None
+        )
+
+
 class DeviceState:
     """Holds THE ONE device connection for the bridge's whole process
     lifetime; swappable only via /connect (e.g. switching COM ports), never
@@ -121,10 +157,11 @@ class DeviceState:
     repro_reconnect_test.py). The caller must know and pass the right mode
     for their backend/board up front.
 
-    - "buffered": connects via admt4000ard1z (admt_evb + TMC5240 required in
-      the IIO context) and reads live data with dev.sensor.rx(), matching
-      the no-OS backend's buffer support. Action jobs (calibration, magnetic
-      reset, motor move, power-down) are available in this mode.
+    - "buffered": connects via _admt4000_kit (admt_evb required, TMC5240
+      optional in the IIO context) and reads live data with
+      dev.sensor.rx(), matching the no-OS backend's buffer support. Action
+      jobs (calibration, magnetic reset, motor move, power-down) all drive
+      the motor, so they're only available when has_motor is True.
     - "polling": connects via the plain admt4000 driver (no admt_evb/motor
       needed), for backends without buffer support -- e.g. the Zephyr
       admt4000 IIO driver, which only implements create/read_attr/write_attr
@@ -167,6 +204,7 @@ class DeviceState:
         self.dev = None
         self.error = None
         self.rx_started = False
+        self.has_motor = False
         self._lock = threading.Lock()
         self.connect(uri, mode)
 
@@ -179,11 +217,15 @@ class DeviceState:
                 except Exception:  # noqa: BLE001
                     pass
                 self.dev = None
+                # Make sure the old context is really freed (socket closed)
+                # before opening a new one -- see close().
+                gc.collect()
+            self.has_motor = False
             try:
                 if mode == "polling":
                     dev = admt4000(uri=uri)
                 else:
-                    dev = admt4000ard1z(uri=uri, motor_direction=-1)
+                    dev = _admt4000_kit(uri=uri, motor_direction=-1)
                     # Must be set before the first rx() call -- the rx buffer
                     # is lazily created on first use and these settings have
                     # no effect once that buffer exists (see adi/rx_tx.py).
@@ -200,6 +242,7 @@ class DeviceState:
                 self.dev = dev
                 self.uri = uri
                 self.mode = mode
+                self.has_motor = getattr(dev, "motor", None) is not None
                 self.error = None
                 self.rx_started = False
             except Exception as e:  # noqa: BLE001
@@ -207,6 +250,24 @@ class DeviceState:
                 self.mode = mode
                 self.error = str(e)
                 logger.warning("Failed to connect to %s (mode=%s): %s", uri, mode, e)
+
+    def close(self, timeout=5.0):
+        """Release the device so libiio closes its connection cleanly.
+
+        Dropping the last reference frees the iio.Context (and any rx
+        buffer first -- buffers hold their device alive), which closes the
+        socket gracefully. Confirmed on the ADIN1110 Ethernet board: if the
+        bridge is force-killed instead, the board keeps treating the dead
+        connection as its client and the next bridge fails with "No device
+        found". Waits up to `timeout` for a running job to release the lock.
+        """
+        acquired = self._lock.acquire(timeout=timeout)
+        try:
+            self.dev = None
+            gc.collect()
+        finally:
+            if acquired:
+                self._lock.release()
 
     def read(self):
         with self._lock:
@@ -361,6 +422,14 @@ class JobManager:
                         " (no admt_evb/motor present on this device)."
                     ),
                 )
+            if self.device_state.dev is not None and not self.device_state.has_motor:
+                raise HTTPException(
+                    status_code=501,
+                    detail=(
+                        "Action unavailable: this board has no TMC5240 motor"
+                        " controller, and every action drives the motor."
+                    ),
+                )
             if self.current is not None and self.current.status == "running":
                 raise HTTPException(
                     status_code=409, detail="Another action job is already running"
@@ -424,6 +493,7 @@ def status():
         "error": state.error,
         "compatible_parts": state.dev.compatible_parts if state.dev else None,
         "rx_started": state.rx_started,
+        "has_motor": state.has_motor,
     }
 
 
@@ -439,6 +509,19 @@ def reading():
 def connect(req: ConnectRequest):
     state.connect(req.uri, req.mode)
     return status()
+
+
+@app.post("/shutdown")
+def shutdown():
+    """Close the device connection cleanly, then exit the process. Used by
+    the Flutter app instead of force-killing the bridge (see
+    DeviceState.close())."""
+    state.close()
+    logger.info("Device connection closed; exiting.")
+    # Exit after this response is sent; os._exit skips finalizers, which is
+    # fine since the device was already released above.
+    threading.Timer(0.2, os._exit, args=(0,)).start()
+    return {"ok": True}
 
 
 @app.websocket("/stream")
@@ -607,8 +690,8 @@ def main():
         choices=["buffered", "polling"],
         default="buffered",
         help="'buffered' (default) connects via admt4000ard1z and reads live"
-        " data with dev.sensor.rx() -- requires admt_evb/TMC5240 in the IIO"
-        " context (no-OS backend). 'polling' connects via the plain admt4000"
+        " data with dev.sensor.rx() -- requires admt_evb in the IIO context"
+        " (no-OS backend); TMC5240 is optional, actions need it. 'polling' connects via the plain admt4000"
         " driver and polls raw attributes one sample at a time -- for"
         " backends without buffer support, e.g. the Zephyr admt4000 IIO"
         " driver. Action jobs (calibration, magnetic reset, motor move,"

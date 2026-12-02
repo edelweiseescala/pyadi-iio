@@ -12,8 +12,9 @@
   Windows CMake build picks it up and copies it alongside
   admt4000_dashboard.exe (see windows/CMakeLists.txt).
 
-  libiio's native runtime (libiio.dll, libiio1.dll, libserialport.dll,
-  libusb-1.0.dll, libxml2.dll, libzstd.dll) is NOT something PyInstaller's
+  libiio's native runtime (v1: libiio.dll, libiio1.dll, libserialport.dll,
+  libusb-1.0.dll, libxml2.dll, libzstd.dll; v0.x: libiio.dll,
+  libserialport-0.dll, libusb-1.0.dll, libxml2.dll) is NOT something PyInstaller's
   import analysis can discover -- the Python `iio` module loads it via
   ctypes.CDLL('libiio.dll') at runtime, not a normal import, so PyInstaller
   never sees that dependency. These must be copied in explicitly. Default
@@ -21,7 +22,7 @@
   installer places them); override -LibiioDir if yours live elsewhere.
 
 .PARAMETER LibiioDir
-  Directory containing the 6 libiio runtime DLLs. Default: C:\Windows\System32.
+  Directory containing the libiio runtime DLLs. Default: C:\Windows\System32.
 
 .EXAMPLE
   .\scripts\build_bridge.ps1
@@ -43,22 +44,43 @@ $OutDir = Join-Path $DashboardDir "windows\bridge"
 $WorkDir = Join-Path $Admt4000Dir "build_bridge_work"
 $DistDir = Join-Path $WorkDir "dist"
 
-# The 6 DLLs the official libiio Windows installer drops together (confirmed
-# by matching file timestamps in a known-good install). bridge.exe's own
-# directory is searched by the OS loader before PATH, so dropping these next
-# to bridge.exe is enough -- no installer needed on the target machine.
-$LibiioDlls = @(
-    "libiio.dll",
-    "libiio1.dll",
-    "libserialport.dll",
-    "libusb-1.0.dll",
-    "libxml2.dll",
-    "libzstd.dll"
-)
+# The DLL set depends on the libiio major version the installed pylibiio
+# targets: pylibiio 1.x loads libiio1.dll (6 DLLs from the v1 installer,
+# confirmed by matching file timestamps in a known-good install), 0.x loads
+# libiio.dll (4 DLLs from the v0.26 installer, confirmed via objdump
+# imports). bridge.exe's own directory is searched by the OS loader before
+# PATH, so dropping these next to bridge.exe is enough -- no installer
+# needed on the target machine.
+$PylibiioVersion = (pip show pylibiio | Select-String "^Version:").ToString().Split()[1]
+if (-not $PylibiioVersion) {
+    throw "pylibiio is not installed in the active Python environment"
+}
+if ([int]$PylibiioVersion.Split(".")[0] -ge 1) {
+    $LibiioDlls = @(
+        "libiio.dll",
+        "libiio1.dll",
+        "libserialport.dll",
+        "libusb-1.0.dll",
+        "libxml2.dll",
+        "libzstd.dll"
+    )
+} else {
+    # NOTE: the libserialport-0.dll shipped by the libiio v0.26 installer
+    # crashes (access violation) on serial connect; the one bundled with IIO
+    # Oscilloscope works. Pass -LibiioDir pointing at a folder with good
+    # copies if yours still has the broken one.
+    $LibiioDlls = @(
+        "libiio.dll",
+        "libserialport-0.dll",
+        "libusb-1.0.dll",
+        "libxml2.dll"
+    )
+}
 
 Write-Host "Repo root:      $RepoRoot"
 Write-Host "Bridge script:  $BridgeScript"
 Write-Host "Output dir:     $OutDir"
+Write-Host "pylibiio:       $PylibiioVersion ($($LibiioDlls.Count) DLLs from $LibiioDir)"
 Write-Host ""
 
 if (-not (Test-Path $BridgeScript)) {

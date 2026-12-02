@@ -32,6 +32,22 @@ DEFAULT_URI = "serial:COM10,230400,8n1"
 ################################################################################
 # Shared helpers (mirrors magnetic_reset_example.py / calibration_example.py)
 ################################################################################
+def raise_io_timeout(ctx, timeout_ms, log):
+    """Best-effort raise of the IIO context's read/write timeout.
+
+    On serial, libiio applies this locally. On the network backend (ip:)
+    libiio 0.26 forwards it to the board's IIO server as a TIMEOUT command,
+    which the no-OS ADIN1110 firmware rejects with EINVAL -- that used to
+    abort calibration/magnetic reset/power-down before they started. Motor
+    moves are waited out with sleep(), not blocking IIO calls, so the
+    default network timeout is fine there.
+    """
+    try:
+        ctx.set_timeout(timeout_ms)
+    except OSError as e:
+        log(f"Note: could not raise IIO timeout ({e}); using the default.")
+
+
 def read_faults(sensor, log):
     sensor.reg_write(0x06, 0x00)
     fault_reg = sensor.faults
@@ -235,7 +251,7 @@ def run_calibration(
         # See run_magnetic_reset's matching comment: large multi-turn
         # rotations can exceed the serial connection's default read/write
         # timeout mid-move.
-        cal_setup.ctx.set_timeout(30000)
+        raise_io_timeout(cal_setup.ctx, 30000, log)
 
         angle_scale = cal_setup.sensor.angle.scale
         temp_scale = cal_setup.sensor.temp.scale
@@ -469,7 +485,7 @@ def run_magnetic_reset(
         # causing a transport-level timeout mid-move even though the motor
         # is still moving correctly. Raise it here rather than in the shared
         # context_manager base class, which every pyadi-iio driver uses.
-        dev.ctx.set_timeout(30000)
+        raise_io_timeout(dev.ctx, 30000, log)
 
         dev.motor.amax = amax
         dev.motor.vmax = vmax
@@ -800,7 +816,7 @@ def run_true_powerdown(uri, reversed_shaft, cw_steps, log, dev=None):
         # See run_magnetic_reset's matching comment: large multi-turn
         # rotations can exceed the serial connection's default read/write
         # timeout mid-move.
-        dev.ctx.set_timeout(30000)
+        raise_io_timeout(dev.ctx, 30000, log)
 
         dev.motor.amax = amax
         dev.motor.vmax = vmax
