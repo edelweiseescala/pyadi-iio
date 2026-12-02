@@ -1,3 +1,10 @@
 # Built by scripts/build_bridge.ps1 -- bridge.exe + bundled libiio DLLs.
 # Not committed: rebuild locally before packaging a release.
 windows/bridge/
+
+# Flutter build cache, regenerated on every build.
+.dart_tool/
+
+# The repo root .gitignore ignores lib/ (Python packaging output), which
+# would otherwise also hide this app's Dart source.
+!lib/
