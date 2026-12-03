@@ -47,37 +47,31 @@ if getattr(sys, "frozen", False):
     )
 
 import uvicorn
+from admt4000_app import (
+    admt4000_kit,
+    run_calibration,
+    run_magnetic_reset,
+    run_tmc5240_basic,
+    run_true_powerdown,
+)
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from admt4000_app import (
-    run_calibration,
-    run_magnetic_reset,
-    run_true_powerdown,
-    run_tmc5240_basic,
-)
 from adi.admt4000 import admt4000
-from adi.admt4000ard1z import admt4000ard1z, admt4000ard2z
-from adi.tmc5240 import tmc5240
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("admt4000_bridge")
 
 app = FastAPI(title="ADMT4000 Bridge")
 app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"],
 )
 
 
 class ConnectRequest(BaseModel):
     uri: str
     mode: str = None  # "buffered" | "polling"; omit to keep the current mode
-
-
 
 
 class CalibrationRequest(BaseModel):
@@ -118,28 +112,6 @@ class PowerdownRequest(BaseModel):
     cw_steps: bool = False
 
 
-class _admt4000_kit(admt4000ard1z):
-    """admt4000ard1z whose TMC5240 motor is optional.
-
-    Some no-OS firmwares (e.g. adin1110_admt4000 over Ethernet) expose
-    admt_evb + a buffer-capable admt4000 but no tmc5240 device, which makes
-    plain admt4000ard1z fail with "No device found with name tmc5240".
-    Probing first and falling back to admt4000ard2z would need a second
-    connection (unreliable on this hardware, see DeviceState), so instead
-    connect once without the motor and attach it from the same IIO context
-    only if it's present. motor is None when the board has no TMC5240.
-    """
-
-    def __init__(self, uri, motor_direction=-1):
-        admt4000ard2z.__init__(self, uri)
-        names = [d.name for d in self._ctx.devices]
-        self.motor = (
-            tmc5240(self._ctx, direction=motor_direction)
-            if "tmc5240" in names
-            else None
-        )
-
-
 class DeviceState:
     """Holds THE ONE device connection for the bridge's whole process
     lifetime; swappable only via /connect (e.g. switching COM ports), never
@@ -157,7 +129,7 @@ class DeviceState:
     repro_reconnect_test.py). The caller must know and pass the right mode
     for their backend/board up front.
 
-    - "buffered": connects via _admt4000_kit (admt_evb required, TMC5240
+    - "buffered": connects via admt4000_kit (admt_evb required, TMC5240
       optional in the IIO context) and reads live data with
       dev.sensor.rx(), matching the no-OS backend's buffer support. Action
       jobs (calibration, magnetic reset, motor move, power-down) all drive
@@ -225,7 +197,7 @@ class DeviceState:
                 if mode == "polling":
                     dev = admt4000(uri=uri)
                 else:
-                    dev = _admt4000_kit(uri=uri, motor_direction=-1)
+                    dev = admt4000_kit(uri=uri, motor_direction=-1)
                     # Must be set before the first rx() call -- the rx buffer
                     # is lazily created on first use and these settings have
                     # no effect once that buffer exists (see adi/rx_tx.py).
@@ -407,11 +379,7 @@ class JobManager:
         self.jobs = {}
 
     def start(
-        self,
-        target,
-        *args,
-        pass_result_callback=False,
-        requires_control_device=False,
+        self, target, *args, pass_result_callback=False, requires_control_device=False,
     ):
         with self._lock:
             if self.device_state.mode == "polling":
@@ -457,7 +425,9 @@ class JobManager:
             with self.device_state._lock:
                 dev = self.device_state.dev
                 if dev is None:
-                    job.log(f"ERROR: {self.device_state.error or 'Device not connected'}")
+                    job.log(
+                        f"ERROR: {self.device_state.error or 'Device not connected'}"
+                    )
                     job.finish(error=self.device_state.error or "Device not connected")
                     return
                 try:

@@ -5,7 +5,6 @@ import argparse
 import csv
 import pprint
 
-import matplotlib.pyplot as plt
 import numpy as np
 
 
@@ -19,6 +18,10 @@ def print_cal_plots(
     blocking=True,
     show_computed=True,
 ):
+    # Imported here so modules that only need the math (e.g. the bridge,
+    # via admt4000_app) don't pay matplotlib's import/font-cache cost.
+    import matplotlib.pyplot as plt
+
     fig = plt.figure(plot_name)
     plt.subplots_adjust(hspace=1)  # Adjust the vertical space between subplots
     plt.subplot(5, 1, 1)

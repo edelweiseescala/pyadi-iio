@@ -10,18 +10,14 @@ application with a shared URI field and an output console.
 import csv
 import math
 import pprint
-import threading
-import tkinter as tk
 from datetime import datetime
 from time import sleep
-from tkinter import messagebox, scrolledtext, ttk
 
 import calibration_utils as cal_utils
-import matplotlib.pyplot as plt
 import numpy as np
 
 from adi.admt4000 import admt4000
-from adi.admt4000ard1z import admt4000ard1z
+from adi.admt4000ard1z import admt4000ard1z, admt4000ard2z
 from adi.tmc5240 import tmc5240
 
 FULL_TURN = 360  # degrees
@@ -32,6 +28,67 @@ DEFAULT_URI = "serial:COM10,230400,8n1"
 ################################################################################
 # Shared helpers (mirrors magnetic_reset_example.py / calibration_example.py)
 ################################################################################
+class admt4000_kit(admt4000ard1z):
+    """admt4000ard1z whose TMC5240 motor is optional.
+
+    Some no-OS firmwares (e.g. adin1110_admt4000 over Ethernet) expose
+    admt_evb + a buffer-capable admt4000 but no tmc5240 device, which makes
+    plain admt4000ard1z fail with "No device found with name tmc5240".
+    Probing first and falling back to admt4000ard2z would need a second
+    connection (unreliable on this hardware), so instead connect once
+    without the motor and attach it from the same IIO context only if it's
+    present. motor is None when the board has no TMC5240.
+    """
+
+    def __init__(self, uri, motor_direction=-1):
+        admt4000ard2z.__init__(self, uri)
+        names = [d.name for d in self._ctx.devices]
+        self.motor = (
+            tmc5240(self._ctx, direction=motor_direction)
+            if "tmc5240" in names
+            else None
+        )
+
+
+def configure_motor(motor, amax, vmax, dmax):
+    """Write the TMC5240 motion profile and verify it actually applied.
+
+    Every move waits abs(distance) * 2 / vmax seconds, so a vmax that didn't
+    take (or reads back <= 0) otherwise surfaces much later as a confusing
+    "sleep length must be non-negative" mid-move. Seen with the motor
+    supply off: the TMC5240 then ignores writes and reads back garbage.
+    """
+    motor.amax = amax
+    motor.vmax = vmax
+    motor.dmax = dmax
+    readback = {"amax": motor.amax, "vmax": motor.vmax, "dmax": motor.dmax}
+    expected = {"amax": amax, "vmax": vmax, "dmax": dmax}
+    wrong = {k: v for k, v in readback.items() if int(v) != int(expected[k])}
+    if wrong:
+        raise RuntimeError(
+            "Motor settings didn't apply ("
+            + ", ".join(
+                f"{k} reads {v}, expected {expected[k]}" for k, v in wrong.items()
+            )
+            + "). Check that the motor power supply is on, then try again."
+        )
+
+
+def use_motor_direction(dev, direction):
+    """Apply a per-run motor direction to a shared (already connected) kit.
+
+    tmc5240's direction is fixed at construction (it only flips the sign of
+    position/velocity/acceleration in software), so when a caller passes a
+    long-lived dev -- the bridge and the GUI do -- the run's reversed_shaft
+    / direction would otherwise be silently ignored. Rebuild the motor
+    object from the SAME IIO context: no second connection, no hardware
+    writes (calibscale etc. live on the device, not in the object).
+    """
+    motor = getattr(dev, "motor", None)
+    if motor is not None and motor._direction != direction:
+        dev.motor = tmc5240(dev._ctx, direction=direction)
+
+
 def raise_io_timeout(ctx, timeout_ms, log):
     """Best-effort raise of the IIO context's read/write timeout.
 
@@ -118,6 +175,8 @@ def run_basic(uri, plot, log):
         dev.rx_enabled_channels = [0, 1]
 
         if plot:
+            import matplotlib.pyplot as plt
+
             fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10, 8))
             turns_data = []
             angle_data = []
@@ -136,7 +195,9 @@ def run_basic(uri, plot, log):
                 ax1.clear()
                 ax1.set_ylim([-10, 60])
                 ax1.plot(turns_data, label="Turns", linewidth=2.0, color="orange")
-                ax1.text(0.02, 0.95, f"Turns: {turns_data[-1]}", transform=ax1.transAxes)
+                ax1.text(
+                    0.02, 0.95, f"Turns: {turns_data[-1]}", transform=ax1.transAxes
+                )
                 ax1.set_title("Turns")
                 ax1.set_ylabel("Value")
                 ax1.legend(loc="upper right")
@@ -145,7 +206,10 @@ def run_basic(uri, plot, log):
                 ax2.set_ylim([0, 400])
                 ax2.plot(angle_data, label="Angle", linewidth=2.0)
                 ax2.text(
-                    0.02, 0.95, f"Angle: {angle_data[-1]:.4f} °", transform=ax2.transAxes
+                    0.02,
+                    0.95,
+                    f"Angle: {angle_data[-1]:.4f} °",
+                    transform=ax2.transAxes,
                 )
                 ax2.set_title("Angle")
                 ax2.set_ylabel("Value")
@@ -246,7 +310,11 @@ def run_calibration(
     step_direction = -1 if cw_steps else 1
 
     owns_device = dev is None
-    cal_setup = dev if dev is not None else admt4000ard1z(uri=uri, motor_direction=direction)
+    cal_setup = (
+        dev if dev is not None else admt4000ard1z(uri=uri, motor_direction=direction)
+    )
+    if not owns_device:
+        use_motor_direction(cal_setup, direction)
     try:
         # See run_magnetic_reset's matching comment: large multi-turn
         # rotations can exceed the serial connection's default read/write
@@ -268,9 +336,7 @@ def run_calibration(
         log("Absolute Angle:  {:.2f}°".format(curr_angle + int(curr_turns) * FULL_TURN))
         log("Temperature: {:.2f}°C".format(curr_temp))
 
-        cal_setup.motor.amax = amax
-        cal_setup.motor.vmax = vmax
-        cal_setup.motor.dmax = dmax
+        configure_motor(cal_setup.motor, amax, vmax, dmax)
 
         usteps_per_full_step = 1 / cal_setup.motor.angular_position.scale
         cal_setup.motor.angular_position.calibscale = full_step_angle
@@ -335,7 +401,10 @@ def run_calibration(
                 cal_angle_error,
                 cal_error_mag,
             ) = cal_utils.harmonic_calibration(primary_angles, ref_angles)
-            corrected_angle_error, corrected_error_mag = cal_utils.calculate_corrections(
+            (
+                corrected_angle_error,
+                corrected_error_mag,
+            ) = cal_utils.calculate_corrections(
                 cal_angle_error, cal_harmonic_errors, ref_angles
             )
 
@@ -393,7 +462,9 @@ def run_calibration(
                 angle_error,
                 error_mag,
             ) = cal_utils.harmonic_calibration(primary_angles, ref_angles)
-            print_harmonic_errors(error_mag, harmonic_errors, scaled_harmonic_errors, log)
+            print_harmonic_errors(
+                error_mag, harmonic_errors, scaled_harmonic_errors, log
+            )
             read_faults(cal_setup.sensor, log)
 
             on_result(
@@ -471,6 +542,7 @@ def run_magnetic_reset(
         dev._disable_dc_dc_after_reset = disable_dc_dc_after_reset
         dev._dc_dc_charge_time_ms = dc_dc_charge_time_ms
         dev._reset_pulse_time_ms = reset_duration_ms
+        use_motor_direction(dev, direction)
     else:
         dev = admt4000ard1z(
             uri=uri,
@@ -487,9 +559,7 @@ def run_magnetic_reset(
         # context_manager base class, which every pyadi-iio driver uses.
         raise_io_timeout(dev.ctx, 30000, log)
 
-        dev.motor.amax = amax
-        dev.motor.vmax = vmax
-        dev.motor.dmax = dmax
+        configure_motor(dev.motor, amax, vmax, dmax)
 
         # try:
         #     board_id = dev.ctx._attrs["hw_mezzanine"]
@@ -648,9 +718,7 @@ def run_magnetic_reset(
             with open(csv_filename, "a") as f:
                 f.write(f"CCW TURNS TEST, {test_pass}\n")
                 f.write(
-                    "CCW TURNS DATA, "
-                    + " ".join(map(str, quarter_turns["CCW"]))
-                    + "\n"
+                    "CCW TURNS DATA, " + " ".join(map(str, quarter_turns["CCW"])) + "\n"
                 )
                 f.write(f"CW TURNS TEST, {test_pass}\n")
                 f.write(
@@ -660,6 +728,8 @@ def run_magnetic_reset(
         log("PASSED" if test_pass else "FAILED")
 
         if plot:
+            import matplotlib.pyplot as plt
+
             colors_turns = ["red" if f != 0 else "blue" for f in fault_list]
             colors_angles = ["red" if f != 0 else "green" for f in fault_list]
             fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(10, 8))
@@ -706,12 +776,12 @@ def run_tmc5240_basic(uri, direction, log, on_result=lambda data: None, dev=None
     # a standalone tmc5240 -- same attributes (amax/vmax/dmax/
     # angular_position) used throughout this function.
     owns_device = dev is None
+    if dev is not None:
+        use_motor_direction(dev, direction)
     motor = dev.motor if dev is not None else tmc5240(uri=uri, direction=direction)
     dev = motor
     try:
-        dev.amax = amax
-        dev.vmax = vmax
-        dev.dmax = dmax
+        configure_motor(dev, amax, vmax, dmax)
 
         on_result(dev.angular_position.processed)
         log(
@@ -812,15 +882,15 @@ def run_true_powerdown(uri, reversed_shaft, cw_steps, log, dev=None):
     owns_device = dev is None
     if dev is None:
         dev = admt4000ard1z(uri=uri, motor_direction=direction)
+    else:
+        use_motor_direction(dev, direction)
     try:
         # See run_magnetic_reset's matching comment: large multi-turn
         # rotations can exceed the serial connection's default read/write
         # timeout mid-move.
         raise_io_timeout(dev.ctx, 30000, log)
 
-        dev.motor.amax = amax
-        dev.motor.vmax = vmax
-        dev.motor.dmax = dmax
+        configure_motor(dev.motor, amax, vmax, dmax)
         dev.motor_sensor_alignment = True
         log("Homing to a known position...")
         dev.rotate_absolute_angle = target_starting_angle
@@ -856,285 +926,10 @@ def run_true_powerdown(uri, reversed_shaft, cw_steps, log, dev=None):
 ################################################################################
 # GUI
 ################################################################################
-class Admt4000App(tk.Tk):
-    def __init__(self):
-        super().__init__()
-        self.title("ADMT4000 Example Suite")
-        self.geometry("820x720")
-
-        self._build_connection_panel()
-        self._build_notebook()
-        self._build_console()
-
-    # -- shared widgets ---------------------------------------------------
-    def _build_connection_panel(self):
-        frame = ttk.Frame(self, padding=8)
-        frame.pack(fill=tk.X)
-        ttk.Label(frame, text="IIO URI:").pack(side=tk.LEFT)
-        self.uri_var = tk.StringVar(value=DEFAULT_URI)
-        ttk.Entry(frame, textvariable=self.uri_var, width=40).pack(
-            side=tk.LEFT, padx=6
-        )
-
-    def _build_console(self):
-        frame = ttk.LabelFrame(self, text="Output", padding=4)
-        frame.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
-        self.console = scrolledtext.ScrolledText(frame, height=16, state="disabled")
-        self.console.pack(fill=tk.BOTH, expand=True)
-
-    def log(self, message):
-        def _append():
-            self.console.configure(state="normal")
-            self.console.insert(tk.END, str(message) + "\n")
-            self.console.see(tk.END)
-            self.console.configure(state="disabled")
-
-        self.after(0, _append)
-
-    # -- tabs ---------------------------------------------------------------
-    def _build_notebook(self):
-        notebook = ttk.Notebook(self)
-        notebook.pack(fill=tk.X, padx=8, pady=(0, 8))
-
-        self._build_basic_tab(notebook)
-        self._build_calibration_tab(notebook)
-        self._build_magnetic_reset_tab(notebook)
-        self._build_tmc5240_tab(notebook)
-        self._build_powerdown_tab(notebook)
-
-    def _run_in_thread(self, button, target, *args):
-        def wrapper():
-            try:
-                target(*args)
-            except Exception as e:  # noqa: BLE001
-                self.log(f"ERROR: {e}")
-                self.after(0, lambda: messagebox.showerror("Error", str(e)))
-            finally:
-                self.after(0, lambda: button.configure(state="normal"))
-
-        button.configure(state="disabled")
-        threading.Thread(target=wrapper, daemon=True).start()
-
-    # 1. Basic ---------------------------------------------------------------
-    def _build_basic_tab(self, notebook):
-        tab = ttk.Frame(notebook, padding=8)
-        notebook.add(tab, text="Basic Readout")
-
-        self.basic_plot_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(
-            tab, text="Enable real-time plotting", variable=self.basic_plot_var
-        ).pack(anchor=tk.W)
-
-        btn = ttk.Button(tab, text="Run Basic Readout")
-        btn.configure(
-            command=lambda: self._run_in_thread(
-                btn,
-                run_basic,
-                self.uri_var.get(),
-                self.basic_plot_var.get(),
-                self.log,
-            )
-        )
-        btn.pack(anchor=tk.W, pady=6)
-
-    # 2. Calibration -----------------------------------------------------
-    def _build_calibration_tab(self, notebook):
-        tab = ttk.Frame(notebook, padding=8)
-        notebook.add(tab, text="Calibration")
-
-        self.cal_use_factory = tk.BooleanVar(value=False)
-        self.cal_no_re_run = tk.BooleanVar(value=False)
-        self.cal_no_calibrate = tk.BooleanVar(value=False)
-        self.cal_zero_correction = tk.BooleanVar(value=True)
-        self.cal_reversed_shaft = tk.BooleanVar(value=False)
-        self.cal_cw_steps = tk.BooleanVar(value=False)
-        self.cal_plot = tk.BooleanVar(value=False)
-        self.cal_full_step_angle = tk.StringVar(value="0.9")
-        self.cal_samples_size = tk.StringVar(value="256")
-        self.cal_cycles = tk.StringVar(value="11")
-        self.cal_starting_turn = tk.StringVar(value="12")
-        self.cal_starting_angle = tk.StringVar(value="0.0")
-
-        checks = ttk.Frame(tab)
-        checks.pack(fill=tk.X)
-        ttk.Checkbutton(
-            checks, text="Use factory correction", variable=self.cal_use_factory
-        ).grid(row=0, column=0, sticky=tk.W)
-        ttk.Checkbutton(
-            checks, text="No re-run after calibration", variable=self.cal_no_re_run
-        ).grid(row=0, column=1, sticky=tk.W)
-        ttk.Checkbutton(
-            checks, text="Skip calibration (no-calibrate)", variable=self.cal_no_calibrate
-        ).grid(row=1, column=0, sticky=tk.W)
-        ttk.Checkbutton(
-            checks, text="Zero correction before running", variable=self.cal_zero_correction
-        ).grid(row=1, column=1, sticky=tk.W)
-        ttk.Checkbutton(
-            checks, text="Reversed shaft", variable=self.cal_reversed_shaft
-        ).grid(row=2, column=0, sticky=tk.W)
-        ttk.Checkbutton(
-            checks, text="CW steps", variable=self.cal_cw_steps
-        ).grid(row=2, column=1, sticky=tk.W)
-        ttk.Checkbutton(
-            checks, text="Enable plotting", variable=self.cal_plot
-        ).grid(row=3, column=0, sticky=tk.W)
-
-        fields = ttk.Frame(tab)
-        fields.pack(fill=tk.X, pady=6)
-        for i, (label, var) in enumerate(
-            [
-                ("Full step angle (deg)", self.cal_full_step_angle),
-                ("Samples size", self.cal_samples_size),
-                ("Cycles", self.cal_cycles),
-                ("Starting turn", self.cal_starting_turn),
-                ("Starting angle (deg)", self.cal_starting_angle),
-            ]
-        ):
-            ttk.Label(fields, text=label + ":").grid(row=i, column=0, sticky=tk.W)
-            ttk.Entry(fields, textvariable=var, width=12).grid(
-                row=i, column=1, sticky=tk.W, padx=4
-            )
-
-        btn = ttk.Button(tab, text="Run Calibration")
-        btn.configure(
-            command=lambda: self._run_in_thread(
-                btn,
-                run_calibration,
-                self.uri_var.get(),
-                self.cal_use_factory.get(),
-                self.cal_no_re_run.get(),
-                self.cal_no_calibrate.get(),
-                self.cal_zero_correction.get(),
-                float(self.cal_full_step_angle.get()),
-                int(self.cal_samples_size.get()),
-                int(self.cal_cycles.get()),
-                int(self.cal_starting_turn.get()),
-                float(self.cal_starting_angle.get()),
-                self.cal_reversed_shaft.get(),
-                self.cal_cw_steps.get(),
-                self.cal_plot.get(),
-                self.log,
-            )
-        )
-        btn.pack(anchor=tk.W)
-
-    # 3. Magnetic reset ----------------------------------------------------
-    def _build_magnetic_reset_tab(self, notebook):
-        tab = ttk.Frame(notebook, padding=8)
-        notebook.add(tab, text="Magnetic Reset")
-
-        self.mr_run_sweep = tk.BooleanVar(value=True)
-        self.mr_plot = tk.BooleanVar(value=False)
-        self.mr_keep_dc_dc_enabled = tk.BooleanVar(value=False)
-        self.mr_reversed_shaft = tk.BooleanVar(value=False)
-        self.mr_log_to_file = tk.BooleanVar(value=False)
-        self.mr_dc_dc_charge_time = tk.StringVar(value="300")
-        self.mr_reset_duration = tk.StringVar(value="1")
-        self.mr_starting_turn = tk.StringVar(value="35")
-        self.mr_full_step_angle = tk.StringVar(value="0.9")
-
-        checks = ttk.Frame(tab)
-        checks.pack(fill=tk.X)
-        ttk.Checkbutton(
-            checks, text="Run verification sweep", variable=self.mr_run_sweep
-        ).grid(row=0, column=0, sticky=tk.W)
-        ttk.Checkbutton(checks, text="Enable plotting", variable=self.mr_plot).grid(
-            row=0, column=1, sticky=tk.W
-        )
-        ttk.Checkbutton(
-            checks, text="Keep DC-DC enabled after reset", variable=self.mr_keep_dc_dc_enabled
-        ).grid(row=1, column=0, sticky=tk.W)
-        ttk.Checkbutton(
-            checks, text="Reversed shaft", variable=self.mr_reversed_shaft
-        ).grid(row=1, column=1, sticky=tk.W)
-        ttk.Checkbutton(
-            checks, text="Log results to file", variable=self.mr_log_to_file
-        ).grid(row=2, column=0, sticky=tk.W)
-
-        fields = ttk.Frame(tab)
-        fields.pack(fill=tk.X, pady=6)
-        for i, (label, var) in enumerate(
-            [
-                ("DC-DC charge time (ms)", self.mr_dc_dc_charge_time),
-                ("Reset pulse duration (ms)", self.mr_reset_duration),
-                ("Starting turn", self.mr_starting_turn),
-                ("Full step angle (deg)", self.mr_full_step_angle),
-            ]
-        ):
-            ttk.Label(fields, text=label + ":").grid(row=i, column=0, sticky=tk.W)
-            ttk.Entry(fields, textvariable=var, width=12).grid(
-                row=i, column=1, sticky=tk.W, padx=4
-            )
-
-        btn = ttk.Button(tab, text="Run Magnetic Reset Test")
-        btn.configure(
-            command=lambda: self._run_in_thread(
-                btn,
-                run_magnetic_reset,
-                self.uri_var.get(),
-                self.mr_run_sweep.get(),
-                self.mr_plot.get(),
-                int(self.mr_dc_dc_charge_time.get()),
-                int(self.mr_reset_duration.get()),
-                not self.mr_keep_dc_dc_enabled.get(),
-                int(self.mr_starting_turn.get()),
-                self.mr_reversed_shaft.get(),
-                float(self.mr_full_step_angle.get()),
-                self.mr_log_to_file.get(),
-                self.log,
-            )
-        )
-        btn.pack(anchor=tk.W)
-
-    # 4. TMC5240 basic -----------------------------------------------------
-    def _build_tmc5240_tab(self, notebook):
-        tab = ttk.Frame(notebook, padding=8)
-        notebook.add(tab, text="TMC5240 Motor Move")
-
-        self.tmc_direction = tk.StringVar(value="-1")
-        ttk.Label(tab, text="Direction (1=CW, -1=CCW):").pack(anchor=tk.W)
-        ttk.Entry(tab, textvariable=self.tmc_direction, width=6).pack(anchor=tk.W)
-
-        btn = ttk.Button(tab, text="Run Motor Move Demo")
-        btn.configure(
-            command=lambda: self._run_in_thread(
-                btn,
-                run_tmc5240_basic,
-                self.uri_var.get(),
-                int(self.tmc_direction.get()),
-                self.log,
-            )
-        )
-        btn.pack(anchor=tk.W, pady=6)
-
-    # 5. True power-down -----------------------------------------------------
-    def _build_powerdown_tab(self, notebook):
-        tab = ttk.Frame(notebook, padding=8)
-        notebook.add(tab, text="True Power-down")
-
-        self.pd_reversed_shaft = tk.BooleanVar(value=False)
-        self.pd_cw_steps = tk.BooleanVar(value=False)
-        ttk.Checkbutton(
-            tab, text="Reversed shaft", variable=self.pd_reversed_shaft
-        ).pack(anchor=tk.W)
-        ttk.Checkbutton(tab, text="CW steps", variable=self.pd_cw_steps).pack(
-            anchor=tk.W
-        )
-
-        btn = ttk.Button(tab, text="Run Power-down Test")
-        btn.configure(
-            command=lambda: self._run_in_thread(
-                btn,
-                run_true_powerdown,
-                self.uri_var.get(),
-                self.pd_reversed_shaft.get(),
-                self.pd_cw_steps.get(),
-                self.log,
-            )
-        )
-        btn.pack(anchor=tk.W, pady=6)
-
-
 if __name__ == "__main__":
-    app = Admt4000App()
-    app.mainloop()
+    # The GUI lives in admt4000_gui.py (PySide6 + hds_pyside6) so that
+    # importing this module -- as the bridge does, for the run_* functions --
+    # never pulls in Qt.
+    from admt4000_gui import main
+
+    main()

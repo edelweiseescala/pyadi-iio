@@ -1,1 +1,6 @@
 matplotlib
+# GUI (admt4000_app.py / admt4000_gui.py)
+PySide6>=6.5
+# hds_pyside6 (Harmonic Design System widgets for PySide6) is not on PyPI;
+# install it from the medpump-agentic-ai repo (dev/gui-design-system):
+#   pip install <path to medpump-agentic-ai>/hds_pyside6
