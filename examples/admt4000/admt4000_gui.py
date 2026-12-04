@@ -508,9 +508,9 @@ class Admt4000Window(HdsAppShell):
             [
                 AppDomain("Live", self._build_live),
                 AppDomain("Calibration", self._build_calibration),
-                AppDomain("Magnetic reset", self._build_magnetic_reset),
+                # AppDomain("Magnetic reset", self._build_magnetic_reset),
                 AppDomain("Motor move", self._build_motor_move),
-                AppDomain("Power-down", self._build_powerdown),
+                # AppDomain("Power-down", self._build_powerdown),
             ],
         )
         self.setWindowTitle(APP_NAME)
