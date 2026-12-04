@@ -592,7 +592,7 @@ class Admt4000Window(HdsAppShell):
             ("angle", "Angle (°)"),
             ("turns", "Turn count"),
             ("abs_angle", "Absolute angle (°)"),
-            ("temp_c", "Temperature (°C)"),
+            # ("temp_c", "Temperature (°C)"),
             ("faults", "Fault register"),
         ]:
             field = HdsInputField(label=label)
@@ -649,7 +649,7 @@ class Admt4000Window(HdsAppShell):
         self._readings["angle"].setText(f"{s['angle']:.3f}")
         self._readings["turns"].setText(f"{s['turns']:.2f}")
         self._readings["abs_angle"].setText(f"{s['abs_angle']:.3f}")
-        self._readings["temp_c"].setText(f"{s['temp_c']:.2f}")
+        # self._readings["temp_c"].setText(f"{s['temp_c']:.2f}")
         self._readings["faults"].setText(f"0x{s['faults']:04X}")
         if s["faults"]:
             self._set_tag(
